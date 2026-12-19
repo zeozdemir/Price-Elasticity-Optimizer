@@ -16,6 +16,7 @@ htmlcov/
 
 # Dataset caches & raw inputs (avoids pushing 100MB+ files)
 data/cleaned_retail.csv
+data/.app_state/
 data/raw/*.csv
 data/raw/*.xlsx
 data/raw/*.zip

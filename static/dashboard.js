@@ -1,27 +1,34 @@
-/* dashboard.js  –  Interactive Econometric & Plotly Engine */
+/* dashboard.js  –  PriceOptix Action-Focused UI (Monthly Revenue + 3 Buckets + Product Modal) */
 (function () {
   "use strict";
 
   let uploadedFiles = [];
-  let activeCurrency = "£";
-  let activeProduct = null;
-  let activeOptData = null;
+  let activeCurrency = "₺";
+  let authMode = "login";
+  let currentRecommendations = null;
+  let activeModalProduct = null;
+  let activeModalOpt = null;
   let simDebounce = null;
+  let globalCostDebounce = null;
 
-  /* ── Formatters ────────────────────────────────────────────────────────── */
+  /* ── Formatters & Helpers ──────────────────────────────────────────────── */
   function fmt_currency(v, cur) {
     if (v == null || isNaN(v)) return "—";
     const c = cur || activeCurrency;
     const num = parseFloat(v);
-    if (num >= 1_000_000) return c + (num / 1_000_000).toFixed(2) + "M";
-    if (num >= 1_000)     return c + (num / 1_000).toFixed(1) + "K";
-    return c + num.toFixed(2);
+    const sign = num < 0 ? "-" : "";
+    const abs = Math.abs(num);
+    if (abs >= 1_000_000) return sign + c + (abs / 1_000_000).toFixed(2) + "M";
+    if (abs >= 1_000) return sign + c + (abs / 1_000).toFixed(1) + "K";
+    return sign + c + abs.toFixed(2);
   }
 
-  function fmt_pct(v) {
+  function fmt_price(v, cur) {
     if (v == null || isNaN(v)) return "—";
-    const n = parseFloat(v);
-    return (n >= 0 ? "+" : "") + n.toFixed(1) + "%";
+    const c = cur || activeCurrency;
+    const num = parseFloat(v);
+    const sign = num < 0 ? "-" : "";
+    return sign + c + Math.abs(num).toLocaleString("tr-TR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   }
 
   function fmt_num(v, decimals = 2) {
@@ -34,435 +41,413 @@
     return (bytes / 1024).toFixed(0) + " KB";
   }
 
+  function escHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
   function el(id) { return document.getElementById(id); }
   function setText(id, txt) { const e = el(id); if (e) e.textContent = txt; }
 
-  /* ── Safe Fetch JSON ───────────────────────────────────────────────────── */
-  async function fetchJSON(url) {
+  function updateCurrencySymbols() {
+    document.querySelectorAll(".cur-sym").forEach(span => {
+      span.textContent = activeCurrency;
+    });
+  }
+
+  async function fetchJSON(url, options) {
     try {
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return await res.json();
+      const res = await fetch(url, options);
+      const data = await res.json().catch(() => null);
+      if (!res.ok) return null;
+      return data;
     } catch (err) {
       console.error("fetchJSON error:", url, err);
       return null;
     }
   }
 
-  /* ── Common Plotly Styling (Clean Light Amethyst) ───────────────────────── */
-  const PLOTLY_FONT = { family: "Inter, -apple-system, sans-serif", color: "#475569", size: 11 };
-  const PLOTLY_LAYOUT_BASE = {
-    paper_bgcolor: "#FFFFFF",
-    plot_bgcolor: "#F8FAFC",
-    font: PLOTLY_FONT,
-    margin: { l: 55, r: 25, t: 30, b: 40 },
-    showlegend: true,
-    legend: { orientation: "h", y: -0.22, x: 0.05, font: { size: 10 } },
-    hovermode: "closest",
-    xaxis: {
-      gridcolor: "#E2E8F0",
-      linecolor: "#CBD5E1",
-      zerolinecolor: "#CBD5E1"
-    },
-    yaxis: {
-      gridcolor: "#E2E8F0",
-      linecolor: "#CBD5E1",
-      zerolinecolor: "#CBD5E1"
-    }
-  };
-
-  /* ── 1. KPI Summary ────────────────────────────────────────────────────── */
-  async function loadSummary() {
-    const data = await fetchJSON("/api/summary");
-    if (!data) return;
-
-    if (data.currency_symbol) {
-      activeCurrency = data.currency_symbol;
-      const cSel = el("dashboard-currency-select");
-      if (cSel) cSel.value = activeCurrency;
-    }
-
-    setText("db-name", data.dataset_name || "Active Dataset");
-
-    const revEl = el("kpi-revenue");
-    if (revEl) {
-      revEl.textContent = fmt_currency(data.total_revenue);
-      revEl.classList.remove("spinner");
-    }
-    setText("kpi-date-range", data.date_range || "—");
-
-    const boostEl = el("kpi-boost");
-    if (boostEl) {
-      boostEl.textContent = (data.best_revenue_boost_pct != null) ? fmt_pct(data.best_revenue_boost_pct) : "—";
-    }
-    setText("kpi-transactions", (data.total_transactions || 0).toLocaleString() + " transactions");
-
-    setText("kpi-top-product", data.top_product || "—");
-    setText("kpi-top-country", "Top Market: " + (data.top_country || "—"));
-
-    const avgEl = el("kpi-avg-elasticity");
-    if (avgEl) {
-      avgEl.textContent = (data.avg_elasticity != null) ? fmt_num(data.avg_elasticity, 2) : "—";
-    }
+  /* ── Screen Switching ──────────────────────────────────────────────────── */
+  function showScreen(name) {
+    ["auth-screen", "upload-screen", "dashboard"].forEach(id => {
+      const node = el(id);
+      if (!node) return;
+      if (id === name) node.classList.remove("hidden");
+      else node.classList.add("hidden");
+    });
   }
 
-  /* ── 2. Time Series & Price Distribution ───────────────────────────────── */
-  async function loadMacroCharts() {
-    const tsData = await fetchJSON("/api/time_series");
-    if (tsData && tsData.dates) {
-      Plotly.newPlot("plot-time-series", [
-        {
-          x: tsData.dates,
-          y: tsData.revenues,
-          type: "scatter",
-          mode: "lines+markers",
-          line: { color: "#7C3AED", width: 2.5, shape: "spline" },
-          marker: { size: 5, color: "#6D28D9" },
-          fill: "tozeroy",
-          fillcolor: "rgba(124, 58, 237, 0.08)",
-          name: "Monthly Revenue"
-        }
-      ], {
-        ...PLOTLY_LAYOUT_BASE,
-        margin: { l: 60, r: 25, t: 25, b: 45 },
-        yaxis: {
-          ...PLOTLY_LAYOUT_BASE.yaxis,
-          tickprefix: activeCurrency,
-          tickformat: ",.0f"
-        }
-      }, { responsive: true, displayModeBar: false });
-    }
+  /* ── Unit Economics Query Builders ─────────────────────────────────────── */
+  function getGlobalEconomicsQuery() {
+    const marginInput = el("global-margin-input");
+    const commEl = el("commission-input");
+    const shipEl = el("shipping-input");
+    const retEl = el("return-input");
+    const vatEl = el("vat-input");
 
-    const distData = await fetchJSON("/api/price_distribution");
-    if (distData && distData.prices) {
-      Plotly.newPlot("plot-price-dist", [
-        {
-          x: distData.prices,
-          type: "histogram",
-          nbinsx: 50,
-          marker: { color: "#A78BFA", line: { color: "#7C3AED", width: 1 } },
-          name: "Price Frequencies"
-        }
-      ], {
-        ...PLOTLY_LAYOUT_BASE,
-        margin: { l: 50, r: 25, t: 25, b: 45 },
-        shapes: [
-          {
-            type: "line",
-            x0: distData.mean,
-            x1: distData.mean,
-            y0: 0,
-            y1: 1,
-            yref: "paper",
-            line: { color: "#D97706", width: 2, dash: "dash" }
-          }
-        ],
-        annotations: [
-          {
-            x: distData.mean,
-            y: 1,
-            yref: "paper",
-            text: `Mean: ${activeCurrency}${distData.mean}`,
-            showarrow: false,
-            font: { color: "#D97706", size: 10 }
-          }
-        ]
-      }, { responsive: true, displayModeBar: false });
-    }
+    const marginFrac = marginInput && marginInput.value !== "" ? (parseFloat(marginInput.value) / 100) : 0.35;
+    const costMargin = Math.min(0.99, Math.max(0.01, 1.0 - marginFrac));
+    const commRate = commEl && commEl.value !== "" ? Math.max(0, parseFloat(commEl.value) / 100) : 0;
+    const shipCost = shipEl && shipEl.value !== "" ? Math.max(0, parseFloat(shipEl.value)) : 0;
+    const retRate = retEl && retEl.value !== "" ? Math.max(0, parseFloat(retEl.value) / 100) : 0;
+    const vatRate = vatEl && vatEl.value !== "" ? Math.max(0, parseFloat(vatEl.value) / 100) : 0;
+
+    const qs = new URLSearchParams();
+    qs.set("cost_margin", costMargin.toFixed(2));
+    if (!isNaN(commRate)) qs.set("commission_rate", commRate.toFixed(4));
+    if (!isNaN(shipCost)) qs.set("shipping_cost", shipCost.toFixed(2));
+    if (!isNaN(retRate)) qs.set("return_rate", retRate.toFixed(4));
+    if (!isNaN(vatRate)) qs.set("vat_rate", vatRate.toFixed(4));
+    return qs.toString();
   }
 
-  /* ── 3. Elasticity Table & Bar Matrix ──────────────────────────────────── */
-  async function loadElasticityMatrix() {
-    const data = await fetchJSON("/api/elasticity");
-    const tbody = el("elasticity-tbody");
+  function getModalEconomicsQuery() {
+    const marginInput = el("global-margin-input");
+    const customCostEl = el("pm-custom-cost");
+    const commEl = el("pm-commission");
+    const shipEl = el("pm-shipping");
+    const retEl = el("pm-return");
+    const vatEl = el("pm-vat");
+
+    const marginFrac = marginInput && marginInput.value !== "" ? (parseFloat(marginInput.value) / 100) : 0.35;
+    const costMargin = Math.min(0.99, Math.max(0.01, 1.0 - marginFrac));
+
+    const customCostVal = customCostEl && customCostEl.value !== "" ? parseFloat(customCostEl.value) : null;
+    const commRate = commEl && commEl.value !== "" ? Math.max(0, parseFloat(commEl.value) / 100) : 0;
+    const shipCost = shipEl && shipEl.value !== "" ? Math.max(0, parseFloat(shipEl.value)) : 0;
+    const retRate = retEl && retEl.value !== "" ? Math.max(0, parseFloat(retEl.value) / 100) : 0;
+    const vatRate = vatEl && vatEl.value !== "" ? Math.max(0, parseFloat(vatEl.value) / 100) : 0;
+
+    const qs = new URLSearchParams();
+    qs.set("cost_margin", costMargin.toFixed(2));
+    if (customCostVal != null && !isNaN(customCostVal) && customCostVal > 0) {
+      qs.set("custom_cost", customCostVal.toFixed(2));
+      qs.set("cost_assumed", "0");
+    }
+    if (!isNaN(commRate)) qs.set("commission_rate", commRate.toFixed(4));
+    if (!isNaN(shipCost)) qs.set("shipping_cost", shipCost.toFixed(2));
+    if (!isNaN(retRate)) qs.set("return_rate", retRate.toFixed(4));
+    if (!isNaN(vatRate)) qs.set("vat_rate", vatRate.toFixed(4));
+    return qs.toString();
+  }
+
+  /* ── Auth & Workspace State ────────────────────────────────────────────── */
+  async function refreshAuthStatus() {
+    const data = await fetchJSON("/api/auth/me");
+    if (!data) return null;
+
+    const uploadPill = el("upload-auth-pill");
+    const navPill = el("nav-auth-pill");
+    const logoutBtn = el("logout-btn");
+    const uploadLogoutBtn = el("upload-logout-btn");
+    const navLoginBtn = el("nav-login-btn");
+    const resetSampleBtn = el("reset-sample-btn");
+
+    if (data.authenticated && data.user) {
+      const label = `Hesap: ${data.user.name}`;
+      if (uploadPill) { uploadPill.textContent = label; uploadPill.classList.add("logged-in"); }
+      if (navPill) { navPill.textContent = label; navPill.classList.add("logged-in"); }
+      if (logoutBtn) logoutBtn.classList.remove("hidden");
+      if (uploadLogoutBtn) uploadLogoutBtn.classList.remove("hidden");
+      if (navLoginBtn) navLoginBtn.classList.add("hidden");
+    } else {
+      const label = "Misafir Oturumu";
+      if (uploadPill) { uploadPill.textContent = label; uploadPill.classList.remove("logged-in"); }
+      if (navPill) { navPill.textContent = label; navPill.classList.remove("logged-in"); }
+      if (logoutBtn) logoutBtn.classList.add("hidden");
+      if (uploadLogoutBtn) uploadLogoutBtn.classList.add("hidden");
+      if (navLoginBtn) navLoginBtn.classList.remove("hidden");
+    }
+
+    if (resetSampleBtn) {
+      if (data.has_custom_data) resetSampleBtn.classList.remove("hidden");
+      else resetSampleBtn.classList.add("hidden");
+    }
+    return data;
+  }
+
+  /* ── Load Monthly Summary & 3 Action Buckets ───────────────────────────── */
+  async function loadDashboardData() {
+    const qs = getGlobalEconomicsQuery();
+    const recs = await fetchJSON(`/api/recommendations?${qs}`);
+
+    if (recs && recs.groups) {
+      if (recs.currency_symbol) {
+        activeCurrency = recs.currency_symbol;
+        const cSel = el("dashboard-currency-select");
+        if (cSel) cSel.value = activeCurrency;
+        updateCurrencySymbols();
+      }
+      setText("db-name", recs.dataset_name || "Aktif Veri Seti");
+      setText("kpi-current-monthly-rev", `${fmt_currency(recs.current_monthly_revenue)} / ay`);
+      setText("kpi-target-monthly-rev", `${fmt_currency(recs.target_monthly_revenue)} / ay`);
+
+      currentRecommendations = recs;
+      renderMonthlyBreakdown(recs.monthly_breakdown || []);
+      renderBuckets();
+    }
+    await refreshAuthStatus();
+  }
+
+  function renderMonthlyBreakdown(rows) {
+    const tbody = el("portfolio-monthly-tbody");
     if (!tbody) return;
+    if (!rows || rows.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="4" class="text-center">Aylık veri bulunamadı</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows.map(r => {
+      const diff = (r.target_revenue || 0) - (r.current_revenue || 0);
+      const diffSign = diff > 0 ? "+" : "";
+      const diffColor = diff > 0 ? "var(--teal)" : (diff < 0 ? "var(--red)" : "var(--text-muted)");
+      return `
+        <tr>
+          <td><strong>${escHtml(r.month)}</strong></td>
+          <td>${fmt_price(r.current_revenue)}</td>
+          <td><strong>${fmt_price(r.target_revenue)}</strong></td>
+          <td style="color:${diffColor};font-weight:700;">${diffSign}${fmt_price(diff)}</td>
+        </tr>`;
+    }).join("");
+  }
 
-    if (!data || Object.keys(data).length === 0) {
-      tbody.innerHTML = '<tr><td colspan="6" class="text-center">No reliable models found</td></tr>';
+  function renderBuckets() {
+    if (!currentRecommendations || !currentRecommendations.groups) return;
+    const query = (el("product-search-input")?.value || "").trim().toLowerCase();
+
+    const metaMap = {
+      hold: { listId: "list-hold", countId: "count-hold", badgeClass: "delta-hold", label: "Sabit" },
+      decrease: { listId: "list-decrease", countId: "count-decrease", badgeClass: "delta-decrease", label: "Azalt" },
+      increase: { listId: "list-increase", countId: "count-increase", badgeClass: "delta-increase", label: "Artır" },
+    };
+
+    ["hold", "decrease", "increase"].forEach(key => {
+      const cfg = metaMap[key];
+      const allItems = currentRecommendations.groups[key] || [];
+      const items = query
+        ? allItems.filter(item => item.product.toLowerCase().includes(query))
+        : allItems;
+
+      setText(cfg.countId, String(items.length));
+      const container = el(cfg.listId);
+      if (!container) return;
+
+      if (items.length === 0) {
+        container.innerHTML = `<div class="bucket-empty">Bu kategoride ürün bulunamadı.</div>`;
+        return;
+      }
+
+      container.innerHTML = items.map(item => {
+        return `
+          <button type="button" class="bucket-item" data-product="${escHtml(item.product)}">
+            <div class="bucket-item-top">
+              <span class="bucket-item-name">${escHtml(item.product)}</span>
+              <span class="bucket-item-delta ${cfg.badgeClass}">${cfg.label}</span>
+            </div>
+            <div class="bucket-item-meta">
+              <span>Fiyat: <strong>${fmt_price(item.current_avg_price)}</strong> → <strong>${fmt_price(item.recommended_price)}</strong></span>
+              <span>Aylık: <strong>${fmt_currency(item.current_monthly_revenue)}</strong> → <strong>${fmt_currency(item.target_monthly_revenue)}</strong></span>
+            </div>
+          </button>`;
+      }).join("");
+
+      container.querySelectorAll(".bucket-item").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const prod = btn.getAttribute("data-product");
+          if (prod) openProductModal(prod, true);
+        });
+      });
+    });
+  }
+
+  /* ── Product Detail Modal ──────────────────────────────────────────────── */
+  function setModalTab(tab) {
+    const sumBtn = el("pm-tab-summary");
+    const chartBtn = el("pm-tab-charts");
+    const sumPanel = el("pm-panel-summary");
+    const chartPanel = el("pm-panel-charts");
+    if (tab === "charts") {
+      sumBtn.classList.remove("active");
+      chartBtn.classList.add("active");
+      sumPanel.classList.add("hidden");
+      chartPanel.classList.remove("hidden");
+      if (activeModalOpt) renderModalChart(activeModalOpt);
+    } else {
+      chartBtn.classList.remove("active");
+      sumBtn.classList.add("active");
+      chartPanel.classList.add("hidden");
+      sumPanel.classList.remove("hidden");
+    }
+  }
+
+  async function openProductModal(productName, syncFromGlobal = false) {
+    activeModalProduct = productName;
+    const modal = el("product-modal");
+    if (modal) modal.classList.remove("hidden");
+
+    if (syncFromGlobal) {
+      setModalTab("summary");
+      if (el("pm-custom-cost")) el("pm-custom-cost").value = "";
+      if (el("pm-commission")) el("pm-commission").value = el("commission-input")?.value || "0";
+      if (el("pm-shipping")) el("pm-shipping").value = el("shipping-input")?.value || "0";
+      if (el("pm-return")) el("pm-return").value = el("return-input")?.value || "0";
+      if (el("pm-vat")) el("pm-vat").value = el("vat-input")?.value || "0";
+    }
+
+    setText("pm-title", productName);
+    setText("pm-subtitle", "Analiz verileri yükleniyor…");
+
+    const qs = getModalEconomicsQuery();
+    const optData = await fetchJSON(`/api/optimize?product=${encodeURIComponent(productName)}&${qs}`);
+
+    if (!optData || optData.error) {
+      setText("pm-subtitle", optData?.error || "Ürün analizi yüklenemedi.");
       return;
     }
 
-    const items = Object.entries(data);
+    activeModalOpt = optData;
 
-    // Populate Table
-    tbody.innerHTML = items.map(([prod, info]) => {
-      let badgeClass = "badge-inelastic";
-      if (info.reliability_badge === "unreliable") badgeClass = "badge-elastic";
-      else if (info.reliability_badge === "caution") badgeClass = "badge-unit";
+    const actionBadge = el("pm-action-badge");
+    const actionLabels = {
+      hold: "Fiyatı Sabit Tutulmalı",
+      decrease: "Fiyatı Azaltılmalı",
+      increase: "Fiyatı Artırılmalı",
+    };
+    if (actionBadge) {
+      actionBadge.className = `action-pill ${optData.recommended_action || "hold"}`;
+      actionBadge.textContent = actionLabels[optData.recommended_action] || "Analiz";
+    }
 
-      const ciText = (info.ci_lower != null && info.ci_upper != null)
-        ? `[${info.ci_lower.toFixed(2)}, ${info.ci_upper.toFixed(2)}]`
-        : "—";
+    setText("pm-subtitle", optData.action_reason || optData.methodology_note);
 
-      return `
-        <tr>
-          <td title="${prod}"><strong>${prod.length > 25 ? prod.slice(0, 25) + "…" : prod}</strong></td>
-          <td>${fmt_num(info.elasticity, 2)}</td>
-          <td><small>${ciText}</small></td>
-          <td><small>${info.p_value != null ? (info.p_value < 0.001 ? "< 0.001" : info.p_value.toFixed(3)) : "—"}</small></td>
-          <td>${fmt_num(info.r_squared, 2)}</td>
-          <td><span class="${badgeClass}">${info.reliability || info.classification}</span></td>
-        </tr>`;
-    }).join("");
+    // Alerts
+    const costAlert = el("pm-cost-alert");
+    const lossAlert = el("pm-loss-alert");
+    if (costAlert) {
+      if (optData.cost_is_assumed) costAlert.classList.remove("hidden");
+      else costAlert.classList.add("hidden");
+    }
+    if (lossAlert) {
+      if (optData.loss_warning) lossAlert.classList.remove("hidden");
+      else lossAlert.classList.add("hidden");
+    }
 
-    // Horizontal Bar Chart
-    const prods = items.slice(0, 10).map(x => x[0].slice(0, 20));
-    const vals = items.slice(0, 10).map(x => x[1].elasticity);
-    const colors = items.slice(0, 10).map(x => {
-      if (x[1].reliability_badge === "reliable") return "#0D9488";
-      if (x[1].reliability_badge === "caution") return "#D97706";
-      return "#DC2626";
-    });
+    // Core 4 Cards: Min / Max / Current Avg / Optimal Price Range
+    setText("pm-min-price", fmt_price(optData.min_observed_price));
+    setText("pm-max-price", fmt_price(optData.max_observed_price));
+    setText("pm-avg-price", fmt_price(optData.current_avg_price));
+    setText("pm-obs-count", `${optData.observation_count || 0} işlem gözlemi`);
 
-    Plotly.newPlot("plot-elasticity-bars", [
-      {
-        y: prods,
-        x: vals,
-        type: "bar",
-        orientation: "h",
-        marker: { color: colors },
-        name: "Elasticity (Ed)"
+    const rng = optData.optimal_price_range || {};
+    setText("pm-suitable-range", `${fmt_price(rng.min)} – ${fmt_price(rng.max)}`);
+    setText("pm-recommended-target", `Önerilen Hedef Fiyat: ${fmt_price(optData.recommended_price)}`);
+
+    // Monthly & Break-even Details Grid
+    setText("pm-current-monthly-rev", `${fmt_price(optData.current_monthly_revenue)} / ay`);
+    setText("pm-target-monthly-rev", `${fmt_price(optData.target_monthly_revenue)} / ay`);
+    setText(
+      "pm-breakeven",
+      optData.break_even_price != null ? fmt_price(optData.break_even_price) : "Kesinti Sınırı Aşıldı"
+    );
+    setText(
+      "pm-volume-rev",
+      `${(optData.total_units_sold || 0).toLocaleString("tr-TR")} adet / ${fmt_currency(optData.total_product_revenue)}`
+    );
+
+    // Month-by-month table inside modal
+    const mTbody = el("pm-monthly-tbody");
+    const mRows = optData.monthly_breakdown || [];
+    if (mTbody) {
+      if (mRows.length === 0) {
+        mTbody.innerHTML = '<tr><td colspan="3" class="text-center">Aylık kayıt yok</td></tr>';
+      } else {
+        mTbody.innerHTML = mRows.map(r => `
+          <tr>
+            <td><strong>${escHtml(r.month)}</strong></td>
+            <td>${fmt_price(r.current_revenue)}</td>
+            <td style="color:var(--teal);font-weight:700;">${fmt_price(r.target_revenue)}</td>
+          </tr>`).join("");
       }
+    }
+
+    // Prepare slider for Tab 2
+    const slider = el("price-slider");
+    if (slider) {
+      const pAvg = optData.current_avg_price;
+      const pRec = optData.recommended_price || pAvg;
+      const minP = Math.max(0.5, Math.min(optData.min_observed_price || pAvg * 0.4, pAvg * 0.3));
+      const maxP = Math.max(optData.max_observed_price * 1.4, pRec * 1.35, pAvg * 2.0);
+      slider.min = minP.toFixed(2);
+      slider.max = maxP.toFixed(2);
+      slider.step = Math.max(0.1, (maxP - minP) / 100).toFixed(2);
+      slider.value = pRec.toFixed(2);
+      setText("sim-slider-min", fmt_price(minP));
+      setText("sim-slider-max", fmt_price(maxP));
+      setText("sim-price-display", fmt_price(pRec));
+      runLiveSimulation(pRec, productName);
+    }
+
+    if (!el("pm-panel-charts").classList.contains("hidden")) {
+      renderModalChart(optData);
+    }
+  }
+
+  function renderModalChart(optData) {
+    if (!optData || !optData.curve_data || optData.curve_data.length === 0) return;
+    const cP = optData.curve_data.map(d => d.price);
+    const cR = optData.curve_data.map(d => d.revenue);
+    const cPi = optData.curve_data.map(d => d.profit);
+
+    Plotly.newPlot("pm-plot-revenue", [
+      { x: cP, y: cR, mode: "lines", name: "Brüt Ciro R(P)", line: { color: "#7C3AED", width: 2.5 } },
+      { x: cP, y: cPi, mode: "lines", name: "Net Kâr Π(P)", line: { color: "#0D9488", width: 2.5, dash: "dot" } },
     ], {
-      ...PLOTLY_LAYOUT_BASE,
-      margin: { l: 120, r: 25, t: 25, b: 40 },
-      xaxis: {
-        ...PLOTLY_LAYOUT_BASE.xaxis,
-        title: "Elasticity Coefficient (Ed)",
-        zeroline: true
-      }
+      paper_bgcolor: "#FFFFFF",
+      plot_bgcolor: "#F8FAFC",
+      font: { family: "Inter, sans-serif", color: "#475569", size: 11 },
+      margin: { l: 55, r: 20, t: 15, b: 38 },
+      legend: { orientation: "h", y: -0.25, x: 0.02 },
+      xaxis: { title: `Fiyat (${activeCurrency})`, gridcolor: "#E2E8F0" },
+      yaxis: { title: activeCurrency, gridcolor: "#E2E8F0", zeroline: true, zerolinecolor: "#DC2626" },
+      shapes: [
+        {
+          type: "line",
+          x0: optData.recommended_price,
+          x1: optData.recommended_price,
+          y0: 0, y1: 1, yref: "paper",
+          line: { color: "#0D9488", width: 2, dash: "dash" }
+        }
+      ]
     }, { responsive: true, displayModeBar: false });
   }
 
-  /* ── 4. Product-Specific Optimization & Curve Plotting ─────────────────── */
-  async function loadProductOptimization(product) {
-    activeProduct = product;
-    const optLoading = el("opt-loading-state");
-    const optContent = el("opt-result-content");
-
-    if (optLoading) optLoading.classList.remove("hidden");
-    if (optContent) optContent.classList.add("hidden");
-
-    const marginSlider = el("margin-input");
-    const marginFrac = marginSlider ? (parseFloat(marginSlider.value) / 100) : 0.65;
-    const costMarginParam = (1.0 - marginFrac).toFixed(2); // cost fraction = 1 - margin
-
-    const [optData, diagData, sdData] = await Promise.all([
-      fetchJSON(`/api/optimize?product=${encodeURIComponent(product)}&cost_margin=${costMarginParam}`),
-      fetchJSON(`/api/product_diagnostics?product=${encodeURIComponent(product)}`),
-      fetchJSON(`/api/supply_demand?product=${encodeURIComponent(product)}`)
-    ]);
-
-    if (optLoading) optLoading.classList.add("hidden");
-    if (optContent) optContent.classList.remove("hidden");
-
-    if (!optData || optData.error) {
-      setText("opt-banner-text", "Unable to fit concave optimization model for this item.");
-      setText("opt-banner-sub", optData?.error || "Requires at least 2 distinct price levels.");
-      setText("opt-current-price", "—");
-      setText("opt-optimal-price", "—");
-      setText("opt-profit-price", "—");
-      setText("opt-revenue-boost", "—");
-      setText("opt-reliability", "—");
-      return;
-    }
-
-    activeOptData = optData;
-
-    // Set Slider bounds around current price
-    const pAvg = optData.current_avg_price;
-    const slider = el("price-slider");
-    if (slider) {
-      const minP = Math.max(0.1, (pAvg * 0.2)).toFixed(2);
-      const maxP = (pAvg * 3.0).toFixed(2);
-      slider.min = minP;
-      slider.max = maxP;
-      slider.step = ((maxP - minP) / 100).toFixed(2);
-      slider.value = optData.optimal_price.toFixed(2);
-      setText("sim-slider-min", fmt_currency(minP));
-      setText("sim-slider-max", fmt_currency(maxP));
-      setText("sim-price-display", fmt_currency(optData.optimal_price));
-    }
-
-    // Banner Text
-    const boostStr = fmt_pct(optData.revenue_increase_pct);
-    setText(
-      "opt-banner-text",
-      `Optimal Price ${fmt_currency(optData.optimal_price)} (+${optData.revenue_increase_pct}% Projected Revenue)`
-    );
-    setText("opt-banner-sub", optData.methodology_note);
-
-    setText("opt-current-price", fmt_currency(optData.current_avg_price));
-    setText("opt-optimal-price", fmt_currency(optData.optimal_price));
-    setText("opt-profit-price", fmt_currency(optData.profit_optimal_price));
-    setText("opt-revenue-boost", boostStr);
-
-    if (diagData) {
-      const relEl = el("opt-reliability");
-      if (relEl) {
-        relEl.textContent = diagData.reliability_badge.toUpperCase();
-        relEl.style.color = (diagData.reliability_badge === "reliable") ? "var(--teal)" : "var(--rose)";
-      }
-    }
-
-    // ── Plot 1: Empirical Demand Curve ──────────────────────────────────────
-    if (diagData && diagData.scatter_points) {
-      const scatX = diagData.scatter_points.map(p => p.price);
-      const scatY = diagData.scatter_points.map(p => p.qty);
-      const fitX  = diagData.fitted_line.map(p => p.price);
-      const fitY  = diagData.fitted_line.map(p => p.qty);
-
-      Plotly.newPlot("plot-demand-curve", [
-        {
-          x: scatX,
-          y: scatY,
-          mode: "markers",
-          type: "scatter",
-          name: "Observations",
-          marker: { color: "#7C3AED", size: 8, opacity: 0.6 }
-        },
-        {
-          x: fitX,
-          y: fitY,
-          mode: "lines",
-          type: "scatter",
-          name: `OLS Fit (Ed = ${diagData.elasticity})`,
-          line: { color: "#0D9488", width: 2.5 }
-        }
-      ], {
-        ...PLOTLY_LAYOUT_BASE,
-        xaxis: { ...PLOTLY_LAYOUT_BASE.xaxis, title: `Unit Price (${activeCurrency})` },
-        yaxis: { ...PLOTLY_LAYOUT_BASE.yaxis, title: "Quantity Demanded" }
-      }, { responsive: true, displayModeBar: false });
-    }
-
-    // ── Plot 2: Revenue & Profit Function Curves ────────────────────────────
-    if (optData.curve_data && optData.curve_data.length > 0) {
-      const cP = optData.curve_data.map(d => d.price);
-      const cR = optData.curve_data.map(d => d.revenue);
-      const cPi = optData.curve_data.map(d => d.profit);
-
-      Plotly.newPlot("plot-revenue-curve", [
-        {
-          x: cP,
-          y: cR,
-          mode: "lines",
-          name: "Revenue R(P)",
-          line: { color: "#7C3AED", width: 3 }
-        },
-        {
-          x: cP,
-          y: cPi,
-          mode: "lines",
-          name: `Profit Π(P) [Cost=${activeCurrency}${optData.unit_cost}]`,
-          line: { color: "#0D9488", width: 2.5, dash: "dot" }
-        }
-      ], {
-        ...PLOTLY_LAYOUT_BASE,
-        xaxis: { ...PLOTLY_LAYOUT_BASE.xaxis, title: `Unit Price (${activeCurrency})` },
-        yaxis: { ...PLOTLY_LAYOUT_BASE.yaxis, title: `Financial Return (${activeCurrency})` },
-        shapes: [
-          {
-            type: "line",
-            x0: optData.optimal_price,
-            x1: optData.optimal_price,
-            y0: 0,
-            y1: 1,
-            yref: "paper",
-            line: { color: "#7C3AED", width: 2, dash: "dash" }
-          },
-          {
-            type: "line",
-            x0: optData.profit_optimal_price,
-            x1: optData.profit_optimal_price,
-            y0: 0,
-            y1: 1,
-            yref: "paper",
-            line: { color: "#0D9488", width: 2, dash: "dash" }
-          }
-        ]
-      }, { responsive: true, displayModeBar: false });
-    }
-
-    // ── Plot 3: Market Clearing Simulation ──────────────────────────────────
-    if (sdData && sdData.prices) {
-      Plotly.newPlot("plot-supply-demand", [
-        {
-          x: sdData.prices,
-          y: sdData.demand_curve,
-          mode: "lines",
-          name: "Empirical Demand D(P)",
-          line: { color: "#7C3AED", width: 2.5 }
-        },
-        {
-          x: sdData.prices,
-          y: sdData.supply_curve,
-          mode: "lines",
-          name: "Calibrated Supply S(P) [εs=0.8]",
-          line: { color: "#D97706", width: 2.5, dash: "dash" }
-        }
-      ], {
-        ...PLOTLY_LAYOUT_BASE,
-        margin: { l: 55, r: 25, t: 20, b: 35 },
-        xaxis: { ...PLOTLY_LAYOUT_BASE.xaxis, title: `Price (${activeCurrency})` },
-        yaxis: { ...PLOTLY_LAYOUT_BASE.yaxis, title: "Market Clearing Quantity" }
-      }, { responsive: true, displayModeBar: false });
-    }
-
-    // Run initial simulation calculation
-    runLiveSimulation(optData.optimal_price, product);
-  }
-
-  /* ── 5. Live Interactive Price Simulator ───────────────────────────────── */
   async function runLiveSimulation(price, product) {
-    const url = `/api/simulate?price=${encodeURIComponent(price)}&product=${encodeURIComponent(product)}`;
-    const data = await fetchJSON(url);
-
-    if (!data || data.error) {
-      setText("sim-qty", "—");
-      setText("sim-rev", "—");
-      setText("sim-profit", "—");
-      setText("sim-vs-opt", "—");
-      return;
-    }
+    const qs = getModalEconomicsQuery();
+    const data = await fetchJSON(
+      `/api/simulate?price=${encodeURIComponent(price)}&product=${encodeURIComponent(product)}&${qs}`
+    );
+    if (!data || data.error) return;
 
     setText("sim-qty", fmt_num(data.estimated_quantity, 1));
     setText("sim-rev", fmt_currency(data.estimated_revenue));
-    setText("sim-profit", fmt_currency(data.estimated_profit));
 
-    const vsOpt = el("sim-vs-opt");
-    if (vsOpt) {
-      const pct = parseFloat(data.vs_optimal_pct);
-      if (isNaN(pct)) {
-        vsOpt.textContent = "—";
-        vsOpt.style.color = "";
-      } else {
-        vsOpt.textContent = fmt_pct(pct);
-        vsOpt.style.color = (pct >= -3) ? "var(--teal)" : "var(--rose)";
-      }
+    const profitEl = el("sim-profit");
+    if (profitEl) {
+      profitEl.textContent = fmt_currency(data.estimated_profit);
+      profitEl.style.color = data.estimated_profit <= 0 ? "var(--red)" : "var(--teal)";
+    }
+
+    const uProfitEl = el("sim-unit-profit");
+    if (uProfitEl) {
+      uProfitEl.textContent = fmt_price(data.estimated_unit_profit);
+      uProfitEl.style.color = data.estimated_unit_profit <= 0 ? "var(--red)" : "var(--teal)";
     }
   }
 
-  function setupSlider() {
-    const slider = el("price-slider");
-    const display = el("sim-price-display");
-    const select = el("product-select");
-    if (!slider || !display || !select) return;
-
-    slider.addEventListener("input", () => {
-      const price = parseFloat(slider.value);
-      display.textContent = fmt_currency(price);
-
-      clearTimeout(simDebounce);
-      simDebounce = setTimeout(() => {
-        if (select.value) {
-          runLiveSimulation(price, select.value);
-        }
-      }, 150);
-    });
-  }
-
-  /* ── 6. File Upload & Sample Engine ────────────────────────────────────── */
+  /* ── Upload Handling ───────────────────────────────────────────────────── */
   function setupUpload() {
     const dropZone = el("drop-zone");
     const fileInput = el("file-input");
@@ -474,6 +459,11 @@
     const curSelect = el("currency-select");
     const sampleBtn = el("load-sample-btn");
 
+    function showError(msg) {
+      uploadError.textContent = msg;
+      uploadError.classList.remove("hidden");
+    }
+
     function renderFileList() {
       if (uploadedFiles.length === 0) {
         fileList.innerHTML = "";
@@ -484,21 +474,19 @@
       actions.style.display = "flex";
       analyseBtn.disabled = false;
       uploadError.classList.add("hidden");
-
       fileList.innerHTML = uploadedFiles.map((f, idx) => `
         <div class="file-item">
           <span class="file-item-icon">${f.name.endsWith(".csv") ? "📄" : "📊"}</span>
-          <span class="file-item-name" title="${f.name}">${f.name}</span>
+          <span class="file-item-name">${escHtml(f.name)}</span>
           <span class="file-item-size">${fmt_size(f.size)}</span>
-          <button class="file-item-remove" data-idx="${idx}" title="Remove file">✕</button>
+          <button class="file-item-remove" data-idx="${idx}" type="button">✕</button>
         </div>
       `).join("");
 
-      document.querySelectorAll(".file-item-remove").forEach(btn => {
+      fileList.querySelectorAll(".file-item-remove").forEach(btn => {
         btn.addEventListener("click", e => {
           e.stopPropagation();
-          const idx = parseInt(btn.dataset.idx, 10);
-          uploadedFiles.splice(idx, 1);
+          uploadedFiles.splice(parseInt(btn.dataset.idx, 10), 1);
           renderFileList();
         });
       });
@@ -506,238 +494,275 @@
 
     function addFiles(newFiles) {
       const validExts = [".csv", ".xlsx", ".xls"];
-      let hasError = false;
-
       Array.from(newFiles).forEach(f => {
         const ext = "." + f.name.split(".").pop().toLowerCase();
         if (!validExts.includes(ext)) {
-          showError(`Unsupported file format: ${f.name}. Please upload CSV or Excel files.`);
-          hasError = true;
+          showError(`Desteklenmeyen dosya: ${f.name}`);
           return;
         }
         if (uploadedFiles.length >= 10) {
-          showError("Maximum upload batch is 10 files.");
-          hasError = true;
+          showError("En fazla 10 dosya yüklenebilir.");
           return;
         }
-        if (!uploadedFiles.some(item => item.name === f.name && item.size === f.size)) {
+        if (!uploadedFiles.some(x => x.name === f.name && x.size === f.size)) {
           uploadedFiles.push(f);
         }
       });
-
-      if (!hasError) uploadError.classList.add("hidden");
       renderFileList();
-    }
-
-    function showError(msg) {
-      uploadError.textContent = msg;
-      uploadError.classList.remove("hidden");
     }
 
     if (dropZone) {
       ["dragenter", "dragover"].forEach(evt => {
-        dropZone.addEventListener(evt, e => {
-          e.preventDefault();
-          e.stopPropagation();
-          dropZone.classList.add("drag-over");
-        });
+        dropZone.addEventListener(evt, e => { e.preventDefault(); dropZone.classList.add("drag-over"); });
       });
       ["dragleave", "drop"].forEach(evt => {
-        dropZone.addEventListener(evt, e => {
-          e.preventDefault();
-          e.stopPropagation();
-          dropZone.classList.remove("drag-over");
-        });
+        dropZone.addEventListener(evt, e => { e.preventDefault(); dropZone.classList.remove("drag-over"); });
       });
       dropZone.addEventListener("drop", e => {
-        if (e.dataTransfer && e.dataTransfer.files) {
-          addFiles(e.dataTransfer.files);
-        }
+        if (e.dataTransfer?.files) addFiles(e.dataTransfer.files);
       });
     }
 
     if (fileInput) {
       fileInput.addEventListener("change", e => {
-        if (e.target.files) {
-          addFiles(e.target.files);
-          fileInput.value = "";
-        }
+        if (e.target.files) { addFiles(e.target.files); fileInput.value = ""; }
       });
     }
 
     if (clearBtn) {
-      clearBtn.addEventListener("click", () => {
-        uploadedFiles = [];
-        renderFileList();
-      });
+      clearBtn.addEventListener("click", () => { uploadedFiles = []; renderFileList(); });
     }
 
     if (analyseBtn) {
       analyseBtn.addEventListener("click", async () => {
         if (uploadedFiles.length === 0) return;
-
         const overlay = el("processing-overlay");
-        const stepText = el("processing-step");
         const bar = el("processing-bar");
-
+        const step = el("processing-step");
         overlay.classList.remove("hidden");
-        bar.style.width = "25%";
-        stepText.textContent = "Ingesting and cleaning transaction records...";
+        bar.style.width = "35%";
+        step.textContent = "Dosya okunuyor ve aylık cirolar hesaplanıyor…";
 
         const formData = new FormData();
         uploadedFiles.forEach(f => formData.append("files", f));
-        formData.append("currency", curSelect ? curSelect.value : "£");
+        formData.append("currency", curSelect ? curSelect.value : "₺");
 
         try {
-          setTimeout(() => {
-            bar.style.width = "55%";
-            stepText.textContent = "Estimating empirical elasticity coefficients & confidence intervals...";
-          }, 800);
-
-          setTimeout(() => {
-            bar.style.width = "85%";
-            stepText.textContent = "Fitting log-quadratic concave revenue curves & Lerner markup points...";
-          }, 1600);
-
           const res = await fetch("/api/upload", { method: "POST", body: formData });
           const result = await res.json();
-
-          if (!res.ok || result.error) {
-            throw new Error(result.error || "Analysis pipeline failed.");
-          }
+          if (!res.ok || result.error) throw new Error(result.error || "Yükleme başarısız.");
 
           bar.style.width = "100%";
-          stepText.textContent = "Calibration complete!";
-
-          setTimeout(() => {
-            activeCurrency = result.currency_symbol || "£";
-            const cSel = el("dashboard-currency-select");
-            if (cSel) cSel.value = activeCurrency;
-
-            const select = el("product-select");
-            if (select && result.top_products) {
-              select.innerHTML = result.top_products
-                .map(p => `<option value="${p}">${p}</option>`)
-                .join("");
-            }
-
-            loadSummary();
-            loadMacroCharts();
-            loadElasticityMatrix();
-            if (result.top_products && result.top_products.length > 0) {
-              loadProductOptimization(result.top_products[0]);
-            }
-
-            overlay.classList.add("hidden");
-            el("upload-screen").classList.add("hidden");
-            el("dashboard").classList.remove("hidden");
-            window.scrollTo({ top: 0, behavior: "smooth" });
-          }, 500);
+          activeCurrency = result.currency_symbol || "₺";
+          updateCurrencySymbols();
+          await loadDashboardData();
+          overlay.classList.add("hidden");
+          showScreen("dashboard");
         } catch (err) {
           overlay.classList.add("hidden");
-          showError(err.message || "Failed to parse files.");
+          showError(err.message || "Dosya işlenemedi.");
         }
       });
     }
 
-    // Sample bypass button
     if (sampleBtn) {
-      sampleBtn.addEventListener("click", () => {
-        el("upload-screen").classList.add("hidden");
-        el("dashboard").classList.remove("hidden");
-        loadSummary();
-        loadMacroCharts();
-        loadElasticityMatrix();
-        const sel = el("product-select");
-        if (sel && sel.value) {
-          loadProductOptimization(sel.value);
-        }
-        window.scrollTo({ top: 0, behavior: "smooth" });
-      });
-    }
-
-    // New analysis switch
-    const newAnBtn = el("new-analysis-btn");
-    if (newAnBtn) {
-      newAnBtn.addEventListener("click", () => {
-        el("dashboard").classList.add("hidden");
-        el("upload-screen").classList.remove("hidden");
-        window.scrollTo({ top: 0, behavior: "smooth" });
+      sampleBtn.addEventListener("click", async () => {
+        showScreen("dashboard");
+        await loadDashboardData();
       });
     }
   }
 
-  /* ── 7. Methodology Modal & Selectors ──────────────────────────────────── */
-  function setupInteractions() {
-    // Product select change
-    const pSel = el("product-select");
-    if (pSel) {
-      pSel.addEventListener("change", () => {
-        if (pSel.value) loadProductOptimization(pSel.value);
-      });
+  /* ── Auth Screen & Interactions ────────────────────────────────────────── */
+  function setupAuthAndInteractions() {
+    const tabLogin = el("screen-tab-login");
+    const tabReg = el("screen-tab-register");
+    const nameWrap = el("screen-auth-name-wrap");
+    const submitBtn = el("screen-auth-submit");
+    const authForm = el("screen-auth-form");
+    const authErr = el("screen-auth-error");
+
+    function setMode(mode) {
+      authMode = mode;
+      if (authErr) authErr.classList.add("hidden");
+      if (mode === "register") {
+        tabReg.classList.add("active");
+        tabLogin.classList.remove("active");
+        nameWrap.classList.remove("hidden");
+        submitBtn.textContent = "Kayıt Ol ve Devam Et";
+      } else {
+        tabLogin.classList.add("active");
+        tabReg.classList.remove("active");
+        nameWrap.classList.add("hidden");
+        submitBtn.textContent = "Giriş Yap";
+      }
     }
 
-    // Margin slider change
-    const mSlider = el("margin-input");
-    const mDisplay = el("margin-display");
-    if (mSlider && mDisplay) {
-      mSlider.addEventListener("input", () => {
-        mDisplay.textContent = mSlider.value + "%";
-        if (pSel && pSel.value) {
-          loadProductOptimization(pSel.value);
+    if (tabLogin) tabLogin.addEventListener("click", () => setMode("login"));
+    if (tabReg) tabReg.addEventListener("click", () => setMode("register"));
+
+    if (authForm) {
+      authForm.addEventListener("submit", async e => {
+        e.preventDefault();
+        if (authErr) authErr.classList.add("hidden");
+        const endpoint = authMode === "register" ? "/api/auth/register" : "/api/auth/login";
+        const payload = {
+          email: el("screen-auth-email").value.trim(),
+          password: el("screen-auth-password").value,
+        };
+        if (authMode === "register") payload.name = el("screen-auth-name").value.trim();
+
+        try {
+          const res = await fetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+          if (!res.ok || data.error) throw new Error(data.error || "Giriş başarısız.");
+          authForm.reset();
+
+          const status = await refreshAuthStatus();
+          if (status && status.has_custom_data) {
+            showScreen("dashboard");
+            await loadDashboardData();
+          } else {
+            showScreen("upload-screen");
+          }
+        } catch (err) {
+          if (authErr) { authErr.textContent = err.message; authErr.classList.remove("hidden"); }
         }
       });
     }
 
-    // Currency inline switch
+    const guestBtn = el("guest-explore-btn");
+    if (guestBtn) {
+      guestBtn.addEventListener("click", async () => {
+        showScreen("dashboard");
+        await loadDashboardData();
+      });
+    }
+
+    const navLoginBtn = el("nav-login-btn");
+    if (navLoginBtn) {
+      navLoginBtn.addEventListener("click", () => showScreen("auth-screen"));
+    }
+
+    async function handleLogout() {
+      await fetchJSON("/api/auth/logout", { method: "POST" });
+      await refreshAuthStatus();
+      showScreen("auth-screen");
+    }
+    if (el("logout-btn")) el("logout-btn").addEventListener("click", handleLogout);
+    if (el("upload-logout-btn")) el("upload-logout-btn").addEventListener("click", handleLogout);
+
+    if (el("new-analysis-btn")) el("new-analysis-btn").addEventListener("click", () => showScreen("upload-screen"));
+    if (el("upload-back-dash-btn")) {
+      el("upload-back-dash-btn").addEventListener("click", async () => {
+        showScreen("dashboard");
+        await loadDashboardData();
+      });
+    }
+
+    if (el("reset-sample-btn")) {
+      el("reset-sample-btn").addEventListener("click", async () => {
+        const res = await fetchJSON("/api/reset_sample", { method: "POST" });
+        if (res && res.success) await loadDashboardData();
+      });
+    }
+
+    const searchInput = el("product-search-input");
+    if (searchInput) searchInput.addEventListener("input", renderBuckets);
+
+    const toggleMonthlyBtn = el("toggle-monthly-btn");
+    const monthlyPanel = el("monthly-breakdown-panel");
+    if (toggleMonthlyBtn && monthlyPanel) {
+      toggleMonthlyBtn.addEventListener("click", () => monthlyPanel.classList.toggle("hidden"));
+    }
+
+    const toggleCostBtn = el("toggle-global-costs-btn");
+    const globalCostPanel = el("global-costs-panel");
+    if (toggleCostBtn && globalCostPanel) {
+      toggleCostBtn.addEventListener("click", () => globalCostPanel.classList.toggle("hidden"));
+    }
+
+    ["global-margin-input", "commission-input", "shipping-input", "return-input", "vat-input"].forEach(id => {
+      const inp = el(id);
+      if (inp) {
+        const refresh = () => {
+          clearTimeout(globalCostDebounce);
+          globalCostDebounce = setTimeout(loadDashboardData, 250);
+        };
+        inp.addEventListener("input", refresh);
+        inp.addEventListener("change", refresh);
+      }
+    });
+
+    const presetBtn = el("apply-tr-marketplace-preset");
+    if (presetBtn) {
+      presetBtn.addEventListener("click", () => {
+        if (el("commission-input")) el("commission-input").value = "18";
+        if (el("shipping-input")) el("shipping-input").value = "45";
+        if (el("return-input")) el("return-input").value = "5";
+        if (el("vat-input")) el("vat-input").value = "20";
+        loadDashboardData();
+      });
+    }
+
     const curSel = el("dashboard-currency-select");
     if (curSel) {
       curSel.addEventListener("change", () => {
         activeCurrency = curSel.value;
-        loadSummary();
-        loadMacroCharts();
-        if (pSel && pSel.value) {
-          loadProductOptimization(pSel.value);
-        }
+        updateCurrencySymbols();
+        loadDashboardData();
       });
     }
 
-    // Modal controls
-    const openBtn = el("open-methodology-btn");
-    const closeBtn = el("close-methodology-btn");
-    const modal = el("methodology-modal");
-    if (openBtn && modal) {
-      openBtn.addEventListener("click", () => modal.classList.remove("hidden"));
-    }
-    if (closeBtn && modal) {
-      closeBtn.addEventListener("click", () => modal.classList.add("hidden"));
-    }
-    if (modal) {
-      modal.addEventListener("click", e => {
-        if (e.target === modal) modal.classList.add("hidden");
+    const prodModal = el("product-modal");
+    if (el("close-product-modal-btn")) el("close-product-modal-btn").addEventListener("click", () => prodModal.classList.add("hidden"));
+    if (prodModal) prodModal.addEventListener("click", e => { if (e.target === prodModal) prodModal.classList.add("hidden"); });
+    if (el("pm-tab-summary")) el("pm-tab-summary").addEventListener("click", () => setModalTab("summary"));
+    if (el("pm-tab-charts")) el("pm-tab-charts").addEventListener("click", () => setModalTab("charts"));
+    if (el("pm-recalc-btn")) {
+      el("pm-recalc-btn").addEventListener("click", () => {
+        if (activeModalProduct) openProductModal(activeModalProduct, false);
       });
     }
+
+    const slider = el("price-slider");
+    if (slider) {
+      slider.addEventListener("input", () => {
+        const p = parseFloat(slider.value);
+        setText("sim-price-display", fmt_price(p));
+        clearTimeout(simDebounce);
+        simDebounce = setTimeout(() => {
+          if (activeModalProduct) runLiveSimulation(p, activeModalProduct);
+        }, 120);
+      });
+    }
+
+    const methModal = el("methodology-modal");
+    if (el("open-methodology-btn")) el("open-methodology-btn").addEventListener("click", () => methModal.classList.remove("hidden"));
+    if (el("close-methodology-btn")) el("close-methodology-btn").addEventListener("click", () => methModal.classList.add("hidden"));
+    if (methModal) methModal.addEventListener("click", e => { if (e.target === methModal) methModal.classList.add("hidden"); });
   }
 
   /* ── Initialization ────────────────────────────────────────────────────── */
-  document.addEventListener("DOMContentLoaded", () => {
+  document.addEventListener("DOMContentLoaded", async () => {
     setupUpload();
-    setupSlider();
-    setupInteractions();
+    setupAuthAndInteractions();
+    updateCurrencySymbols();
 
-    // Initial check: if summary has data, render dashboard directly
-    fetchJSON("/api/summary").then(data => {
-      if (data && data.total_rows && data.total_rows > 0) {
-        el("upload-screen").classList.add("hidden");
-        el("dashboard").classList.remove("hidden");
-        loadSummary();
-        loadMacroCharts();
-        loadElasticityMatrix();
-        const pSel = el("product-select");
-        if (pSel && pSel.value) {
-          loadProductOptimization(pSel.value);
-        }
+    const auth = await refreshAuthStatus();
+    if (auth && auth.authenticated) {
+      if (auth.has_custom_data) {
+        showScreen("dashboard");
+        await loadDashboardData();
+      } else {
+        showScreen("upload-screen");
       }
-    });
+    } else {
+      showScreen("auth-screen");
+    }
   });
 })();

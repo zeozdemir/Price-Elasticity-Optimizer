@@ -13,8 +13,7 @@ The project combines statistical regression, economic pricing models, and intera
 | Flask | Web application and API |
 | Pandas | Data loading and manipulation |
 | NumPy | Numerical calculations |
-| Statsmodels | Statistical modeling and regression analysis |
-| SciPy | Numerical optimization and root finding |
+| SciPy | Statistical regression (`scipy.stats`), numerical optimization, and root finding |
 | Plotly.js | Interactive visualizations |
 | HTML, CSS, JavaScript | Frontend development |
 | pytest | Automated testing |
